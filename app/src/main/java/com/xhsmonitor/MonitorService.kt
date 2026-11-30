@@ -423,11 +423,13 @@ class MonitorService : AccessibilityService() {
                     // 找不到按钮时，尝试点输入区右侧 / 键盘搜索键的常见位置
                     clicked = tapAt(0.93f, 0.08f) || tapAt(0.82f, 0.10f) || tapAt(0.50f, 0.08f)
                 }
+                // 若停在「用户」分栏，切回「综合」，避免逐个点进个人主页
+                ensureComprehensiveTab(root)
                 notesThisRound = 0
                 scrollEmptyCount = 0
                 visited.clear()
                 state = State.COLLECT_NOTES
-                schedule(2300)
+                schedule(if (humanMode) HumanBehavior.actionDelay(2300) else 2300)
             }
 
             State.COLLECT_NOTES -> {
@@ -670,12 +672,29 @@ class MonitorService : AccessibilityService() {
         return input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
+    /**
+     * 判断是否为「用户卡片」。小红书搜索结果会把用户账号和笔记混排，
+     * 用户卡片点进去是个人主页而不是笔记，读不到评论，必须排除。
+     * 资源名被混淆，只能靠卡片内文案特征识别。
+     */
+    private fun isUserCard(node: AccessibilityNodeInfo): Boolean {
+        val texts = leafTexts(node).take(40)
+        val joined = texts.joinToString(" ")
+        if (joined.contains("粉丝") || joined.contains("小红书号") ||
+            joined.contains("获赞与收藏") || joined.contains("IP属地")
+        ) return true
+        val hasFollowBtn = texts.any { it == "关注" || it == "已关注" }
+        val hasNoteStat = texts.any { it.contains("笔记") }
+        return hasFollowBtn && hasNoteStat
+    }
+
     private fun collectNoteCards(root: AccessibilityNodeInfo, keyword: String): List<Card> {
         val result = mutableListOf<Card>()
         traverse(root) { node ->
             if (!node.isClickable) return@traverse
             val rect: Rect = nodeBounds(node) ?: return@traverse
             if (rect.width() < 200 || rect.height() < 60) return@traverse
+            if (isUserCard(node)) return@traverse
 
             val visible = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
             val idHit = matchesId(node, selectors.noteCardIds)
@@ -687,6 +706,21 @@ class MonitorService : AccessibilityService() {
             }
         }
         return result.distinctBy { it.key }
+    }
+
+    /** 搜索结果页切回「综合」，避免停留在「用户」tab 导致点进去全是个人主页 */
+    private fun ensureComprehensiveTab(root: AccessibilityNodeInfo): Boolean {
+        var tab: AccessibilityNodeInfo? = null
+        traverse(root) { node ->
+            if (tab == null && node.isClickable) {
+                val t = node.text?.toString()?.trim().orEmpty()
+                val d = node.contentDescription?.toString()?.trim().orEmpty()
+                if (t == "综合" || d == "综合") tab = node
+            }
+        }
+        val target = tab ?: return false
+        val clicked = if (humanMode) tapNodeHuman(target) else false
+        return clicked || target.performAction(AccessibilityNodeInfo.ACTION_CLICK) || tapNode(target)
     }
 
     private fun findTitleIn(node: AccessibilityNodeInfo): String {
@@ -727,6 +761,74 @@ class MonitorService : AccessibilityService() {
     )
 
     private fun looksLikeTime(s: String): Boolean = timeHintRegex.containsMatchIn(s)
+
+    /**
+     * 评论时间限定：只保留最近 2 天（48 小时）内的评论。
+     * 小红书时间文案是相对时间，这里把常见格式折算成毫秒时间戳再与阈值比较。
+     * 返回 null 表示无法判断时间的评论——按"从严"原则丢弃，不入库。
+     */
+    private fun parseCommentTimeMs(text: String, now: Long): Long? {
+        val s = text.trim()
+        if (s.isEmpty()) return null
+        val dayMs = 86_400_000L
+        if (s.contains("刚刚") || s.contains("今天")) return now
+        Regex("(\\d+)\\s*分钟前").find(s)?.let {
+            val m = it.groupValues[1].toLongOrNull() ?: return@let
+            return now - m * 60_000L
+        }
+        return parseByPattern(s, now, dayMs)
+    }
+
+    /** 兜底解析：小时前 / 天前 / 昨天 / 前天 / 周几 / 具体日期 */
+    private fun parseByPattern(s: String, now: Long, dayMs: Long): Long? {
+        Regex("(\\d+)\\s*小时前").find(s)?.let {
+            val h = it.groupValues[1].toLongOrNull() ?: return@let
+            if (h < 48) return now - h * 3_600_000L
+        }
+        Regex("(\\d+)\\s*天前").find(s)?.let {
+            val d = it.groupValues[1].toLongOrNull() ?: return@let
+            if (d <= 2) return now - d * dayMs
+        }
+        if (s.contains("昨天")) return now - dayMs
+        if (s.contains("前天")) return now - 2 * dayMs
+        val cal = java.util.Calendar.getInstance()
+        val today = cal.get(java.util.Calendar.DAY_OF_WEEK)
+        val weekMap = mapOf(
+            "一" to java.util.Calendar.MONDAY, "二" to java.util.Calendar.TUESDAY,
+            "三" to java.util.Calendar.WEDNESDAY, "四" to java.util.Calendar.THURSDAY,
+            "五" to java.util.Calendar.FRIDAY, "六" to java.util.Calendar.SATURDAY,
+            "日" to java.util.Calendar.SUNDAY, "天" to java.util.Calendar.SUNDAY
+        )
+        for ((cn, dow) in weekMap) {
+            if (s.contains("周$cn") || s.contains("星期$cn") || s.contains("星期$cn")) {
+                val diff = (today - dow + 7) % 7
+                return now - diff.toLong() * dayMs
+            }
+        }
+        Regex("(\\d{4})-(\\d{1,2})-(\\d{1,2})").find(s)?.let {
+            val y = it.groupValues[1].toIntOrNull() ?: return@let
+            val m = it.groupValues[2].toIntOrNull() ?: return@let
+            val d = it.groupValues[3].toIntOrNull() ?: return@let
+            val c = java.util.Calendar.getInstance()
+            c.set(y, m - 1, d, 23, 59, 59)
+            return c.timeInMillis
+        }
+        Regex("^(\\d{1,2})-(\\d{1,2})$").find(s)?.let {
+            val m = it.groupValues[1].toIntOrNull() ?: return@let
+            val d = it.groupValues[2].toIntOrNull() ?: return@let
+            val c = java.util.Calendar.getInstance()
+            c.set(c.get(java.util.Calendar.YEAR), m - 1, d, 23, 59, 59)
+            if (c.timeInMillis > now) c.add(java.util.Calendar.YEAR, -1)
+            return c.timeInMillis
+        }
+        return null
+    }
+
+    /** 评论是否在限定时间窗内（默认 2 天）；时间解析不出时丢弃 */
+    private fun isRecentComment(timeText: String, now: Long, windowMs: Long = 2 * 86_400_000L): Boolean {
+        val ts = parseCommentTimeMs(timeText, now) ?: return false
+        return now - ts <= windowMs && ts <= now + 60_000L
+    }
 
     private fun isNoise(s: String): Boolean {
         if (s.isBlank()) return true
@@ -777,6 +879,7 @@ class MonitorService : AccessibilityService() {
                     .joinToString(" ")
                     .take(500)
                 if (content.isBlank()) continue
+                if (!isRecentComment(time, now)) continue
                 result.add(
                     CommentRecord(
                         CommentRecord.makeId(keyword, noteTitle, author, content),
@@ -799,6 +902,7 @@ class MonitorService : AccessibilityService() {
             val time = if (i + 2 < texts.size && looksLikeTime(texts[i + 2])) texts[i + 2] else ""
             i += if (time.isNotEmpty()) 3 else 2
             if (isNoise(author) || isNoise(content)) continue
+            if (!isRecentComment(time, now)) continue
             result.add(
                 CommentRecord(
                     CommentRecord.makeId(keyword, noteTitle, author, content),
