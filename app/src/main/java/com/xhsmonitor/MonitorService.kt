@@ -81,6 +81,7 @@ class MonitorService : AccessibilityService() {
     private var resting = false
     private var targetCommentScrolls = 2
     private var justReturnedFromNote = false
+    private var tabCheckedThisRound = false
     private var findSearchRetryCount = 0
     private var inputRetryCount = 0
 
@@ -178,6 +179,7 @@ class MonitorService : AccessibilityService() {
         commentScrollCount = 0
         typingRetryCount = 0
         justReturnedFromNote = false
+        tabCheckedThisRound = false
         findSearchRetryCount = 0
         inputRetryCount = 0
         visited.clear()
@@ -224,6 +226,7 @@ class MonitorService : AccessibilityService() {
         if (needBack) performGlobalAction(GLOBAL_ACTION_BACK)
         findSearchRetryCount = 0
         inputRetryCount = 0
+        tabCheckedThisRound = false
         keywordIndex++
         notesThisRound = 0
         scrollEmptyCount = 0
@@ -423,8 +426,6 @@ class MonitorService : AccessibilityService() {
                     // 找不到按钮时，尝试点输入区右侧 / 键盘搜索键的常见位置
                     clicked = tapAt(0.93f, 0.08f) || tapAt(0.82f, 0.10f) || tapAt(0.50f, 0.08f)
                 }
-                // 若停在「用户」分栏，切回「综合」，避免逐个点进个人主页
-                ensureComprehensiveTab(root)
                 notesThisRound = 0
                 scrollEmptyCount = 0
                 visited.clear()
@@ -439,6 +440,14 @@ class MonitorService : AccessibilityService() {
                 if (keyword.isNullOrBlank() || notesThisRound >= maxNotes) {
                     nextKeyword(!cameFromNote)
                     return
+                }
+                // 刚进入结果页时切回「综合」一次，避免停在用户/商品/图片分栏
+                if (!tabCheckedThisRound) {
+                    tabCheckedThisRound = true
+                    if (ensureComprehensiveTab(root)) {
+                        schedule(if (humanMode) HumanBehavior.actionDelay(1400) else 1400)
+                        return
+                    }
                 }
                 val cards = collectNoteCards(root, keyword)
                 val fresh = cards.firstOrNull { !visited.contains(it.key) }
@@ -688,22 +697,32 @@ class MonitorService : AccessibilityService() {
         return hasFollowBtn && hasNoteStat
     }
 
+    /**
+     * 搜索结果里的笔记卡片。
+     * 关键：小红书资源名被混淆、可点击容器自身通常没有 text，标题在子节点里，
+     * 所以不再用「节点文字含关键词」来判定；改为靠结构特征——
+     * 排除顶部搜索框/分栏区域、尺寸够大、非用户卡，再从子树文字取标题。
+     */
     private fun collectNoteCards(root: AccessibilityNodeInfo, keyword: String): List<Card> {
         val result = mutableListOf<Card>()
+        val metrics = resources.displayMetrics
+        val screenW = metrics.widthPixels
+        val screenH = metrics.heightPixels
+        val topExclude = screenH * 0.20f
         traverse(root) { node ->
             if (!node.isClickable) return@traverse
             val rect: Rect = nodeBounds(node) ?: return@traverse
-            if (rect.width() < 200 || rect.height() < 60) return@traverse
+            // 顶部 20% 是搜索框和「综合/用户/商品/图片/视频」分栏，绝不能当成笔记点
+            if (rect.top < topExclude) return@traverse
+            if (rect.width() < screenW * 0.28f || rect.height() < 120f) return@traverse
             if (isUserCard(node)) return@traverse
 
-            val visible = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
-            val idHit = matchesId(node, selectors.noteCardIds)
-            val textHit = visible.length >= keyword.length + 2 &&
-                    visible.contains(keyword, ignoreCase = true)
-            if (idHit || textHit) {
-                val title = if (visible.isNotBlank()) visible.take(60) else findTitleIn(node)
-                result.add(Card(node, "${visible.take(40)}|${rect.left},${rect.top}", title))
-            }
+            val texts = leafTexts(node)
+                .map { it.trim() }
+                .filter { it.length >= 3 && !isNoise(it) && !looksLikeTime(it) }
+            if (texts.isEmpty()) return@traverse
+            val title = texts.first().take(60)
+            result.add(Card(node, "$title|${rect.left},${rect.top}", title))
         }
         return result.distinctBy { it.key }
     }
