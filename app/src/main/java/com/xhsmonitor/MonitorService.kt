@@ -472,7 +472,7 @@ class MonitorService : AccessibilityService() {
                     notesThisRound++
                     currentNoteTitle = fresh.title
                     commentScrollCount = 0
-                    targetCommentScrolls = if (humanMode) (2 + kotlin.random.Random.nextInt(3)) else 3
+                    targetCommentScrolls = if (humanMode) HumanBehavior.commentScrollRounds() else 2
                     state = State.READ_COMMENTS
                     // 先停留「看正文」，再去读评论
                     schedule(if (humanMode) HumanBehavior.readingPauseMs() else 1800)
@@ -512,6 +512,8 @@ class MonitorService : AccessibilityService() {
                 } else {
                     performGlobalAction(GLOBAL_ACTION_BACK)
                     justReturnedFromNote = true
+                    // 从笔记返回后重新校验一次分栏，防止停留在「用户」tab
+                    tabCheckedThisRound = false
                     state = State.COLLECT_NOTES
                     schedule(if (humanMode) HumanBehavior.actionDelay(1100) else 1300)
                 }
@@ -694,8 +696,17 @@ class MonitorService : AccessibilityService() {
         ) return true
         val hasFollowBtn = texts.any { it == "关注" || it == "已关注" }
         val hasNoteStat = texts.any { it.contains("笔记") }
-        return hasFollowBtn && hasNoteStat
+        if (hasFollowBtn && hasNoteStat) return true
+        // 样式不同的账号卡：有「关注」按钮且文本条目很少，基本可判定是账号而非笔记
+        if (hasFollowBtn && texts.count { it.length >= 2 } <= 6) return true
+        return false
     }
+
+    /** 顶部导航/筛选词：子树里几乎全是这些词，说明是 tab 控件，不是笔记 */
+    private val navTabWords = setOf(
+        "全部", "用户", "商品", "图片", "视频", "问点点", "综合", "最新",
+        "一年制", "上海", "报考条件", "免试入学", "筛选", "发现", "推荐", "关注"
+    )
 
     /**
      * 搜索结果里的笔记卡片。
@@ -708,36 +719,47 @@ class MonitorService : AccessibilityService() {
         val metrics = resources.displayMetrics
         val screenW = metrics.widthPixels
         val screenH = metrics.heightPixels
-        val topExclude = screenH * 0.20f
+        // 顶部两行（搜索框 + 全部/用户/商品 tab + 综合/最新筛选）整体排除，
+        // 从 20% 提到 32%，物理上盖住吸顶后的筛选栏，杜绝点到 tab
+        val topExclude = screenH * 0.32f
         traverse(root) { node ->
             if (!node.isClickable) return@traverse
             val rect: Rect = nodeBounds(node) ?: return@traverse
-            // 顶部 20% 是搜索框和「综合/用户/商品/图片/视频」分栏，绝不能当成笔记点
             if (rect.top < topExclude) return@traverse
-            if (rect.width() < screenW * 0.28f || rect.height() < 120f) return@traverse
+            if (rect.width() < screenW * 0.28f || rect.height() < 160f) return@traverse
             if (isUserCard(node)) return@traverse
 
             val texts = leafTexts(node)
                 .map { it.trim() }
                 .filter { it.length >= 3 && !isNoise(it) && !looksLikeTime(it) }
             if (texts.isEmpty()) return@traverse
+            // 子树文字几乎全是导航词 → 这是 tab/筛选控件，不是笔记
+            val navLike = texts.count { navTabWords.contains(it) }.toFloat() / texts.size
+            if (navLike >= 0.6f) return@traverse
             val title = texts.first().take(60)
             result.add(Card(node, "$title|${rect.left},${rect.top}", title))
         }
         return result.distinctBy { it.key }
     }
 
-    /** 搜索结果页切回「综合」，避免停留在「用户」tab 导致点进去全是个人主页 */
+    /**
+     * 搜索结果页切回「全部」主分栏——只有它下面才是笔记瀑布流。
+     * 「用户/商品/图片/视频」tab 点进去是账号列表，读不到评论，必须切回。
+     * 优先找「全部」；若平台给了选中态且已选中，则不重复点击。
+     */
     private fun ensureComprehensiveTab(root: AccessibilityNodeInfo): Boolean {
-        var tab: AccessibilityNodeInfo? = null
+        var allTab: AccessibilityNodeInfo? = null
+        var comprehensive: AccessibilityNodeInfo? = null
         traverse(root) { node ->
-            if (tab == null && node.isClickable) {
+            if (node.isClickable) {
                 val t = node.text?.toString()?.trim().orEmpty()
                 val d = node.contentDescription?.toString()?.trim().orEmpty()
-                if (t == "综合" || d == "综合") tab = node
+                if (allTab == null && (t == "全部" || d == "全部")) allTab = node
+                if (comprehensive == null && (t == "综合" || d == "综合")) comprehensive = node
             }
         }
-        val target = tab ?: return false
+        val target = allTab ?: comprehensive ?: return false
+        if (target.isSelected) return false
         val clicked = if (humanMode) tapNodeHuman(target) else false
         return clicked || target.performAction(AccessibilityNodeInfo.ACTION_CLICK) || tapNode(target)
     }
@@ -939,9 +961,19 @@ class MonitorService : AccessibilityService() {
         if (humanMode && Random.nextDouble() < 0.55 && swipeUpGesture()) return true
 
         var done = false
+        val metrics = resources.displayMetrics
+        val minTop = metrics.heightPixels * 0.28f
+        // 只滚动「位于屏幕中下部、面积够大」的列表容器。
+        // 顶部那条 全部/用户/商品 tab 也是可滚动控件，绝不能对它发 ACTION_SCROLL_FORWARD，
+        // 否则会把 tab 横向滚一格，把「用户」顶到眼前，然后被误当成笔记点进去。
+        fun scrollableList(n: AccessibilityNodeInfo): Boolean {
+            if (!n.isScrollable) return false
+            val r = nodeBounds(n) ?: return false
+            return r.top >= minTop && r.height() >= metrics.heightPixels * 0.35f
+        }
         var current: AccessibilityNodeInfo? = node
         while (current != null && !done) {
-            if (current.isScrollable &&
+            if (scrollableList(current) &&
                 current.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
             ) {
                 done = true
@@ -950,7 +982,7 @@ class MonitorService : AccessibilityService() {
         }
         if (!done) {
             traverse(node) { n ->
-                if (!done && n.isScrollable &&
+                if (!done && scrollableList(n) &&
                     n.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
                 ) done = true
             }
