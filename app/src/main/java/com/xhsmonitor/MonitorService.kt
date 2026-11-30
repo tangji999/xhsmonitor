@@ -472,7 +472,7 @@ class MonitorService : AccessibilityService() {
                     notesThisRound++
                     currentNoteTitle = fresh.title
                     commentScrollCount = 0
-                    targetCommentScrolls = if (humanMode) HumanBehavior.commentScrollRounds() else 2
+                    targetCommentScrolls = if (humanMode) (2 + kotlin.random.Random.nextInt(3)) else 3
                     state = State.READ_COMMENTS
                     // 先停留「看正文」，再去读评论
                     schedule(if (humanMode) HumanBehavior.readingPauseMs() else 1800)
