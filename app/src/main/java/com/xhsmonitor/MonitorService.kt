@@ -411,12 +411,17 @@ class MonitorService : AccessibilityService() {
             }
 
             State.SUBMIT_SEARCH -> {
-                val button = findFirst(root, selectors.searchButtonTexts, emptyList(), clickableOnly = true)
-                if (button != null) {
-                    val clicked = if (humanMode) tapNodeHuman(button) else false
-                    if (!clicked) button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                // 提交搜索：优先精确找「搜索」按钮，兼容不可点击的 TextView（取其可点击父容器）
+                val submit = findSubmitButton(root)
+                    ?: findFirst(root, listOf("搜索", "搜一下", "Search"), emptyList())
+                var clicked = false
+                if (submit != null) {
+                    if (humanMode) clicked = tapNodeHuman(submit)
+                    if (!clicked) clicked = submit.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    if (!clicked) clicked = tapNode(submit)
                 } else {
-                    if (!tapAt(0.82f, 0.10f)) tapAt(0.50f, 0.08f)
+                    // 找不到按钮时，尝试点输入区右侧 / 键盘搜索键的常见位置
+                    clicked = tapAt(0.93f, 0.08f) || tapAt(0.82f, 0.10f) || tapAt(0.50f, 0.08f)
                 }
                 notesThisRound = 0
                 scrollEmptyCount = 0
@@ -593,6 +598,47 @@ class MonitorService : AccessibilityService() {
         if (corner != null) return corner
         val byId = findFirst(root, emptyList(), selectors.searchEntryIds, clickableOnly = true)
         return byId ?: findFirst(root, selectors.searchEntryTexts, emptyList(), clickableOnly = true)
+    }
+
+    /**
+     * 搜索页的提交按钮：小红书资源名被混淆，只能靠文案。
+     * 按钮常是不可点击的 TextView，命中后向上找可点击父容器来点击。
+     * 只取屏幕上半部分，避免误命中评论/正文里的「搜索」字样。
+     */
+    private fun findSubmitButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var exact: AccessibilityNodeInfo? = null
+        var loose: AccessibilityNodeInfo? = null
+        val metrics = resources.displayMetrics
+        val topLimit = metrics.heightPixels * 0.32f
+        traverse(root) { node ->
+            val cls = node.className?.toString() ?: ""
+            if (cls.contains("EditText", ignoreCase = true)) return@traverse
+            val r = nodeBounds(node) ?: return@traverse
+            if (r.top > topLimit) return@traverse
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val exactHit = text == "搜索" || desc == "搜索" ||
+                    text.equals("Search", ignoreCase = true) ||
+                    desc.equals("Search", ignoreCase = true)
+            val looseHit = (text.length <= 6 && text.contains("搜索")) ||
+                    (desc.length <= 6 && desc.contains("搜索"))
+            if (exact == null && exactHit) {
+                exact = clickableTarget(node)
+            } else if (loose == null && looseHit) {
+                loose = clickableTarget(node)
+            }
+        }
+        return exact ?: loose
+    }
+
+    /** 节点自身不可点击时，向上找最近的可点击父容器 */
+    private fun clickableTarget(node: AccessibilityNodeInfo): AccessibilityNodeInfo {
+        var cur: AccessibilityNodeInfo? = node
+        while (cur != null) {
+            if (cur.isClickable) return cur
+            cur = cur.parent
+        }
+        return node
     }
 
     private fun findEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
